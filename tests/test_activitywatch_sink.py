@@ -154,3 +154,40 @@ def test_emit_keeps_events_not_fully_covered_by_same_app() -> None:
     inserted = sink.emit(bucket, [other_app, extends_past])
 
     assert inserted == 2
+
+
+def test_emit_inserts_only_uncovered_part_when_rerun_widens_window() -> None:
+    # `--since 1h` stored the boundary interval clipped to [12:40, 13:00];
+    # a later `--since 24h` yields the full [12:00, 13:00].
+    bucket = "bucket-widened"
+    clipped = make_event(
+        datetime(2026, 5, 6, 12, 40, tzinfo=UTC), 1200, "com.example.app"
+    )
+    full = make_event(datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app")
+    client = FakeActivityWatchClient(existing_events={bucket: [clipped]})
+    sink = ActivityWatchSink(client)
+
+    inserted = sink.emit(bucket, [full])
+
+    assert inserted == 1
+    (_, sent), = client.insert_events_calls
+    assert sent[0].timestamp == full.timestamp
+    assert sent[0].duration == timedelta(minutes=40)
+    assert sent[0].data == full.data
+
+
+def test_emit_trims_partial_same_app_overlap() -> None:
+    bucket = "bucket-trim"
+    existing = make_event(
+        datetime(2026, 5, 6, 12, 0, tzinfo=UTC), 3600, "com.example.app"
+    )
+    extends_past = make_event(
+        existing.timestamp + timedelta(minutes=50), 1200, "com.example.app"
+    )
+    client = FakeActivityWatchClient(existing_events={bucket: [existing]})
+    sink = ActivityWatchSink(client)
+
+    assert sink.emit(bucket, [extends_past]) == 1
+    (_, sent), = client.insert_events_calls
+    assert sent[0].timestamp == datetime(2026, 5, 6, 13, 0, tzinfo=UTC)
+    assert sent[0].duration == timedelta(minutes=10)

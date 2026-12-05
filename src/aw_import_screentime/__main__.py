@@ -549,21 +549,34 @@ class ActivityWatchSink:
 
         deduped: list[Event] = []
         seen_keys = {_event_identity_key(event) for event in existing}
-        # A rerun with a later --since clips the boundary interval to a new
-        # start, so its exact key differs from the stored event. Treat an event
-        # whose span is already covered by a stored event of the same app as a
-        # duplicate too.
+        # A rerun with a different --since clips the boundary interval, so its
+        # exact key differs from the stored event. A later cutoff yields a
+        # sub-span of the stored copy; an earlier one yields a wider span that
+        # contains it. Insert only the parts no stored same-app event covers.
         seen_spans = [_event_span(event) for event in existing]
         skipped_duplicates = 0
         for event in events:
             key = _event_identity_key(event)
             span = _event_span(event)
-            if key in seen_keys or any(_span_covers(seen, span) for seen in seen_spans):
+            if key in seen_keys:
                 skipped_duplicates += 1
                 continue
-            deduped.append(event)
+            pieces = _uncovered_pieces(span, seen_spans)
+            if not pieces:
+                skipped_duplicates += 1
+                continue
+            for piece_start, piece_end in pieces:
+                if (piece_start, piece_end) == (span[0], span[1]):
+                    piece = event
+                else:
+                    piece = Event(
+                        timestamp=piece_start,
+                        duration=piece_end - piece_start,
+                        data=event.data,
+                    )
+                deduped.append(piece)
+                seen_spans.append((piece_start, piece_end, span[2]))
             seen_keys.add(key)
-            seen_spans.append(span)
 
         if not deduped:
             logger.info(
@@ -605,8 +618,25 @@ def _event_span(event: Event) -> EventSpan:
     return (start, end, str(app) if app is not None else None)
 
 
-def _span_covers(outer: EventSpan, inner: EventSpan) -> bool:
-    return outer[2] == inner[2] and outer[0] <= inner[0] and inner[1] <= outer[1]
+def _uncovered_pieces(
+    span: EventSpan, seen_spans: Sequence[EventSpan]
+) -> list[tuple[datetime, datetime]]:
+    """Parts of *span* that no stored span of the same app overlaps."""
+    pieces = [(span[0], span[1])]
+    for seen_start, seen_end, seen_app in seen_spans:
+        if seen_app != span[2]:
+            continue
+        remaining: list[tuple[datetime, datetime]] = []
+        for start, end in pieces:
+            if seen_end <= start or end <= seen_start:
+                remaining.append((start, end))
+                continue
+            if start < seen_start:
+                remaining.append((start, seen_start))
+            if seen_end < end:
+                remaining.append((seen_end, end))
+        pieces = remaining
+    return pieces
 
 
 def _event_time_window(events: Sequence[Event]) -> tuple[datetime, datetime]:
