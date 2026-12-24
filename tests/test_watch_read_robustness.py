@@ -335,6 +335,33 @@ def test_older_file_that_may_become_readable_defers_the_scan(
     assert scan(state) == [150.0, 200.0]
 
 
+def test_file_that_never_becomes_readable_stops_blocking_its_device(
+    tmp_path, monkeypatch
+):
+    make_stream_files(
+        tmp_path,
+        monkeypatch,
+        "dev",
+        [("f1", [ev("com.a", 150.0, False)]), ("f2", [ev("com.b", 200.0, True)])],
+    )
+    good = mod.iter_app_in_focus_events
+
+    def iter_fn(p):
+        if Path(p).name == "f1":
+            raise PermissionError("locked")
+        return good(p)
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", iter_fn)
+    clock = [1000.0]
+    monkeypatch.setattr(mod.time, "monotonic", lambda: clock[0])
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == []
+    clock[0] += mod.WATCH_ACCESS_ERROR_GRACE_SECONDS - 1
+    assert scan(state) == []
+    clock[0] += 1
+    assert scan(state) == [200.0]
+
+
 def test_idle_rescan_reads_only_the_newest_file(tmp_path, monkeypatch):
     make_stream_files(
         tmp_path,

@@ -775,6 +775,8 @@ def save_watermarks(last_cf: Watermarks) -> None:
 class DeviceState:
     # Files read so far, as they were then. Not persisted: a restart reads all.
     seen: FileStamps = field(default_factory=dict)
+    # When each file first failed with an access error (monotonic). Not persisted.
+    access_errors: dict[Path, float] = field(default_factory=dict)
     last_cf: float = float("-inf")
     last_advance_wall: float = 0.0
     open_interval: Optional[OpenIntervalState] = None
@@ -801,6 +803,8 @@ class NewEvents:
 
 WATCH_TAIL_FILE_LIMIT = 2
 WATCH_SAFETY_RESCAN_SECONDS = 60.0
+# How long an older file with an access error may hold up its device
+WATCH_ACCESS_ERROR_GRACE_SECONDS = 600.0
 
 
 def read_new_events_for_device(
@@ -809,12 +813,15 @@ def read_new_events_for_device(
     *,
     tail_limit: int = WATCH_TAIL_FILE_LIMIT,
 ) -> NewEvents:
-    """Return decoded protobufs newer than the watermark without mutating state.
+    """Return decoded protobufs newer than the watermark.
+
+    The caller commits the result to state; only `access_errors` is updated here.
 
     The watermark moves to the newest event of the scan, so the scan has to cover
     every file that is new or changed, wherever it sorts by mtime. A file that may
     become readable later defers the scan; otherwise its events would end up below
-    the watermark.
+    the watermark. An access error does so for a limited time, or one file that
+    never becomes readable would stop the device's imports for good.
     """
     # Stamped before reading, so a write during the read is seen next time.
     try:
@@ -863,11 +870,18 @@ def read_new_events_for_device(
                 del seen[fp]  # still unread if it comes back
                 continue
             age = time.time() - seen[fp][0] / 1e9
-            if isinstance(e, OSError) or age < WATCH_SAFETY_RESCAN_SECONDS:
+            now = time.monotonic()
+            retry = age < WATCH_SAFETY_RESCAN_SECONDS or (
+                isinstance(e, OSError)
+                and now - state.access_errors.setdefault(fp, now)
+                < WATCH_ACCESS_ERROR_GRACE_SECONDS
+            )
+            if retry:
                 logger.warning("[%s] cannot read %s yet, will retry: %s", dev, fp, e)
                 return NewEvents([], None, None, False)
             logger.warning("[%s] skipping unreadable file %s: %s", dev, fp, e)
             continue
+        state.access_errors.pop(fp, None)
         new_events.extend(file_events)
 
     if not new_events:
