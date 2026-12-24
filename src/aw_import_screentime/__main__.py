@@ -817,7 +817,11 @@ def read_new_events_for_device(
     the watermark.
     """
     # Stamped before reading, so a write during the read is seen next time.
-    seen = stat_files(tail_device_files(dev, limit=0))
+    try:
+        seen = stat_files(tail_device_files(dev, limit=0))
+    except OSError as e:
+        logger.warning("[%s] cannot list files yet, will retry: %s", dev, e)
+        return NewEvents([], None, None, False)
     files = list(seen)
     if not files:
         logger.debug("[%s] no files found", dev)
@@ -856,6 +860,7 @@ def read_new_events_for_device(
                 return NewEvents([], None, None, False)
             if isinstance(e, FileNotFoundError):
                 logger.debug("[%s] file vanished before it was read: %s", dev, fp)
+                del seen[fp]  # still unread if it comes back
                 continue
             age = time.time() - seen[fp][0] / 1e9
             if isinstance(e, OSError) or age < WATCH_SAFETY_RESCAN_SECONDS:
@@ -1831,6 +1836,10 @@ def cmd_watch(
                     if not res.events:
                         if res.seen is not None:
                             state.seen = res.seen
+                        else:
+                            # Not left to the idle rescan: other devices can
+                            # keep waking the loop before it is due.
+                            schedule_retry(dev, delay=WATCH_SAFETY_RESCAN_SECONDS)
                         continue
 
                     # Ensure chronological order for stitching

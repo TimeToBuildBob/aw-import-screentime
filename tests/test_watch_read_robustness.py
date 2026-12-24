@@ -379,3 +379,72 @@ def test_file_event_during_startup_is_accepted(tmp_path, monkeypatch, state_path
         read_fn=read_fn,
     )
     assert isinstance(result.exception, StopLoop), repr(result.exception)
+
+
+def test_access_error_after_listing_defers_the_scan(tmp_path, monkeypatch):
+    make_stream_files(
+        tmp_path, monkeypatch, "dev", [("f1", [ev("com.a", 150.0, True)])]
+    )
+    good = mod.stat_files
+
+    def denied(files):
+        raise PermissionError("locked")
+
+    monkeypatch.setattr(mod, "stat_files", denied)
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == []
+    assert state.last_cf == 100.0
+
+    monkeypatch.setattr(mod, "stat_files", good)
+    assert scan(state) == [150.0]
+
+
+def test_file_that_vanished_and_came_back_unchanged_is_read(tmp_path, monkeypatch):
+    make_stream_files(
+        tmp_path,
+        monkeypatch,
+        "dev",
+        [("f1", [ev("com.a", 250.0, False)]), ("f2", [ev("com.b", 200.0, True)])],
+    )
+    good = mod.iter_app_in_focus_events
+
+    def iter_fn(p):
+        if Path(p).name == "f1":
+            raise FileNotFoundError(p)
+        return good(p)
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", iter_fn)
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == [200.0]
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", good)
+    assert scan(state) == [250.0]
+
+
+def test_deferred_scan_is_retried_while_another_device_keeps_waking_the_loop(
+    tmp_path, monkeypatch, state_paths
+):
+    captured = []
+    scans = {"busy": 0, "stuck": 0}
+
+    def read_fn(dev, state, **kw):
+        scans[dev] += 1
+        if dev == "stuck":
+            if scans[dev] == 2:
+                raise StopLoop()
+            return mod.NewEvents([], None, None, False)
+        if scans[dev] > 500:
+            raise AssertionError("the deferred device was never scanned again")
+        time.sleep(0.001)
+        handler, path = next(c for c in captured if Path(c[1]).name == "busy")
+        handler.on_any_event(SimpleNamespace(is_directory=False, src_path=f"{path}/1"))
+        return mod.NewEvents([], {}, None, False)
+
+    result = run_watch(
+        tmp_path,
+        monkeypatch,
+        ["busy", "stuck"],
+        observer_cls=make_observer_cls(captured),
+        read_fn=read_fn,
+    )
+    assert isinstance(result.exception, StopLoop), repr(result.exception)
