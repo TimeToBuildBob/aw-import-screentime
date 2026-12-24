@@ -897,15 +897,11 @@ def drain_changed_devices(
 
 def determine_watch_scan_targets(
     *,
-    woke: bool,
+    rescan_due: bool,
     drained_changed: set[DeviceId],
     all_device_ids: Sequence[DeviceId],
 ) -> set[DeviceId]:
-    if drained_changed:
-        return drained_changed
-    if not woke:
-        return set(all_device_ids)
-    return set()
+    return set(all_device_ids) if rescan_due else drained_changed
 
 
 # --------------------------------------------------------------------------------------
@@ -1806,27 +1802,27 @@ def cmd_watch(
         changed.update(ids)
     wake.set()
 
-    # main loop (purely event-driven: no timeout polling)
+    # main loop: event-driven, plus a rescan of all devices for deferred scans and
+    # missed notifications. Its deadline is fixed, so events cannot postpone it.
+    next_rescan = time.monotonic() + WATCH_SAFETY_RESCAN_SECONDS
     with client:
         try:
             while True:
-                woke = wake.wait(timeout=WATCH_SAFETY_RESCAN_SECONDS)
-                if woke:
+                if wake.wait(timeout=max(0.0, next_rescan - time.monotonic())):
                     wake.clear()
 
+                rescan_due = time.monotonic() >= next_rescan
+                if rescan_due:
+                    next_rescan = time.monotonic() + WATCH_SAFETY_RESCAN_SECONDS
                 to_scan = determine_watch_scan_targets(
-                    woke=woke,
+                    rescan_due=rescan_due,
                     drained_changed=drain_changed_devices(changed, changed_lock),
                     all_device_ids=ids,
                 )
                 if not to_scan:
                     continue  # spurious wake-ups; loop again
-                if not woke:
-                    logger.debug(
-                        "Safety rescan triggered after %.1fs idle; devices=%s",
-                        WATCH_SAFETY_RESCAN_SECONDS,
-                        sorted(to_scan),
-                    )
+                if rescan_due:
+                    logger.debug("Safety rescan; devices=%s", sorted(to_scan))
 
                 need_flush = False
                 for dev in to_scan:
@@ -1836,10 +1832,6 @@ def cmd_watch(
                     if not res.events:
                         if res.seen is not None:
                             state.seen = res.seen
-                        else:
-                            # Not left to the idle rescan: other devices can
-                            # keep waking the loop before it is due.
-                            schedule_retry(dev, delay=WATCH_SAFETY_RESCAN_SECONDS)
                         continue
 
                     # Ensure chronological order for stitching

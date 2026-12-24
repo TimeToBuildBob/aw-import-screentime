@@ -421,7 +421,7 @@ def test_file_that_vanished_and_came_back_unchanged_is_read(tmp_path, monkeypatc
     assert scan(state) == [250.0]
 
 
-def test_deferred_scan_is_retried_while_another_device_keeps_waking_the_loop(
+def test_busy_device_does_not_postpone_the_rescan_of_the_others(
     tmp_path, monkeypatch, state_paths
 ):
     captured = []
@@ -434,7 +434,7 @@ def test_deferred_scan_is_retried_while_another_device_keeps_waking_the_loop(
                 raise StopLoop()
             return mod.NewEvents([], None, None, False)
         if scans[dev] > 500:
-            raise AssertionError("the deferred device was never scanned again")
+            raise AssertionError("the other device was never scanned again")
         time.sleep(0.001)
         handler, path = next(c for c in captured if Path(c[1]).name == "busy")
         handler.on_any_event(SimpleNamespace(is_directory=False, src_path=f"{path}/1"))

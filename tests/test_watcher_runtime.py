@@ -43,10 +43,10 @@ def test_read_new_events_for_device_catches_unread_events_on_startup(
     assert result.dirty is True
 
 
-def test_determine_watch_scan_targets_uses_timeout_as_safety_rescan() -> None:
+def test_determine_watch_scan_targets_rescans_all_devices_when_due() -> None:
     targets = mod.determine_watch_scan_targets(
-        woke=False,
-        drained_changed=set(),
+        rescan_due=True,
+        drained_changed={"device-1"},
         all_device_ids=["device-1", "device-2"],
     )
 
@@ -55,7 +55,7 @@ def test_determine_watch_scan_targets_uses_timeout_as_safety_rescan() -> None:
 
 def test_determine_watch_scan_targets_skips_spurious_wake_without_changes() -> None:
     targets = mod.determine_watch_scan_targets(
-        woke=True,
+        rescan_due=False,
         drained_changed=set(),
         all_device_ids=["device-1", "device-2"],
     )
