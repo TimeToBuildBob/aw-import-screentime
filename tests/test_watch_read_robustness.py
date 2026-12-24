@@ -1,6 +1,7 @@
 """Regression tests for watch-mode file reading: catch-up, vanished and unreadable files."""
 
 import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -48,7 +49,6 @@ def make_stream_files(tmp_path, monkeypatch, dev, contents):
 def test_catch_up_reads_all_files_newer_than_watermark(tmp_path, monkeypatch):
     # State from the previous run: watermark 100, app A still in foreground since 90.
     state = mod.DeviceState(
-        last_file=None,
         last_cf=100.0,
         open_interval=mod.OpenIntervalState("com.a", 90.0),
     )
@@ -266,3 +266,116 @@ def test_unreadable_newest_file_defers_scan(tmp_path, monkeypatch):
     res = mod.read_new_events_for_device("dev", mod.DeviceState(last_cf=100.0))
     assert res.events == []
     assert res.new_last_cf is None
+
+
+def scan(state):
+    """One scan, committed to the state as the watch loop does."""
+    res = mod.read_new_events_for_device("dev", state)
+    if res.seen is not None:
+        state.seen = res.seen
+    if res.new_last_cf is not None:
+        state.last_cf = res.new_last_cf
+    return [e.cf_absolute_time for e in res.events]
+
+
+def test_files_that_arrive_behind_the_last_read_file_are_read(tmp_path, monkeypatch):
+    d = make_stream_files(
+        tmp_path,
+        monkeypatch,
+        "dev",
+        [
+            ("f1", [ev("com.a", 150.0, False)]),
+            ("f2", [ev("com.b", 160.0, True)]),
+            ("f3", [ev("com.b", 110.0, True)]),
+            ("f4", [ev("com.b", 170.0, False)]),
+        ],
+    )
+    late = [d / "f1", d / "f2", d / "f4"]
+    for p in late:
+        p.rename(tmp_path / p.name)
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == [110.0]
+
+    # Sync delivers three files; two of them have an older mtime than f3.
+    for p in late:
+        (tmp_path / p.name).rename(p)
+    assert sorted(scan(state)) == [150.0, 160.0, 170.0]
+
+
+@pytest.mark.parametrize(
+    "error, just_written",
+    [(PermissionError("locked"), False), (ValueError("truncated"), True)],
+)
+def test_older_file_that_may_become_readable_defers_the_scan(
+    tmp_path, monkeypatch, error, just_written
+):
+    d = make_stream_files(
+        tmp_path,
+        monkeypatch,
+        "dev",
+        [("f1", [ev("com.a", 150.0, False)]), ("f2", [ev("com.b", 200.0, True)])],
+    )
+    if just_written:
+        now = time.time()
+        os.utime(d / "f1", (now - 2, now - 2))
+        os.utime(d / "f2", (now - 1, now - 1))
+    good = mod.iter_app_in_focus_events
+
+    def iter_fn(p):
+        if Path(p).name == "f1":
+            raise error
+        return good(p)
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", iter_fn)
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == []
+    assert state.last_cf == 100.0
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", good)
+    assert scan(state) == [150.0, 200.0]
+
+
+def test_idle_rescan_reads_only_the_newest_file(tmp_path, monkeypatch):
+    make_stream_files(
+        tmp_path,
+        monkeypatch,
+        "dev",
+        [(f"f{i}", [ev("com.a", float(i), True)]) for i in range(1, 6)],
+    )
+    good = mod.iter_app_in_focus_events
+    read = []
+
+    def iter_fn(p):
+        read.append(Path(p).name)
+        return good(p)
+
+    monkeypatch.setattr(mod, "iter_app_in_focus_events", iter_fn)
+    state = mod.DeviceState(last_cf=100.0)
+    assert scan(state) == []
+    assert read == ["f1", "f2", "f3", "f4", "f5"]
+    read.clear()
+    assert scan(state) == []
+    assert read == ["f5"]
+
+
+def test_file_event_during_startup_is_accepted(tmp_path, monkeypatch, state_paths):
+    captured = []
+
+    def load_states():
+        handler, path = captured[0]
+        # The observer runs before the runtimes exist.
+        handler.on_any_event(SimpleNamespace(is_directory=False, src_path=f"{path}/1"))
+        return {}
+
+    def read_fn(dev, state, **kw):
+        raise StopLoop()
+
+    monkeypatch.setattr(mod, "load_device_states", load_states)
+    result = run_watch(
+        tmp_path,
+        monkeypatch,
+        ["dev"],
+        observer_cls=make_observer_cls(captured),
+        read_fn=read_fn,
+    )
+    assert isinstance(result.exception, StopLoop), repr(result.exception)

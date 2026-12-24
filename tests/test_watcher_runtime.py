@@ -22,7 +22,7 @@ def test_read_new_events_for_device_catches_unread_events_on_startup(
     newer.write_bytes(b"new")
 
     unread = make_focus_event("com.example.app", 150.0, True)
-    state = mod.DeviceState(last_file=None, last_cf=100.0)
+    state = mod.DeviceState(last_cf=100.0)
 
     monkeypatch.setattr(mod, "tail_device_files", lambda dev, limit: [older, newer])
 
@@ -38,7 +38,7 @@ def test_read_new_events_for_device_catches_unread_events_on_startup(
     result = mod.read_new_events_for_device("device-1", state)
 
     assert result.events == [unread]
-    assert result.new_last_file == newer
+    assert result.seen is not None and set(result.seen) == {older, newer}
     assert result.new_last_cf == 150.0
     assert result.dirty is True
 
